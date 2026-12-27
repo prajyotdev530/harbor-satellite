@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -189,6 +191,93 @@ func TestFetchTags(t *testing.T) {
 		_, err := fetchTags(context.Background(), client, addr, "nonexistent", true)
 		require.Error(t, err)
 	})
+}
+
+// pagedRegistry serves items two at a time under path, the way a registry
+// splits a long listing, and returns its host.
+func pagedRegistry(t *testing.T, path string, items []string, response func([]string) any) string {
+	t.Helper()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, path, r.URL.Path)
+
+		start := 0
+		if last := r.URL.Query().Get("last"); last != "" {
+			start = slices.Index(items, last) + 1
+		}
+		end := min(start+2, len(items))
+		if end < len(items) {
+			w.Header().Set("Link", fmt.Sprintf(`<%s?last=%s&n=2>; rel="next"`, path, url.QueryEscape(items[end-1])))
+		}
+		writeJSON(t, w, response(items[start:end]))
+	}))
+	t.Cleanup(srv.Close)
+
+	return strings.TrimPrefix(srv.URL, "http://")
+}
+
+func TestFetchCatalogReadsEveryPage(t *testing.T) {
+	want := []string{"library/alpine", "library/busybox", "library/nginx", "library/redis", "team/app"}
+	addr := pagedRegistry(t, "/v2/_catalog", want, func(page []string) any {
+		return catalogResponse{Repositories: page}
+	})
+
+	repos, err := fetchCatalog(context.Background(), http.DefaultClient, addr, true)
+	require.NoError(t, err)
+	require.Equal(t, want, repos)
+}
+
+func TestFetchTagsReadsEveryPage(t *testing.T) {
+	want := []string{"1.0", "1.1", "1.2", "1.3", "latest"}
+	addr := pagedRegistry(t, "/v2/team/app/tags/list", want, func(page []string) any {
+		return tagsResponse{Tags: page}
+	})
+
+	tags, err := fetchTags(context.Background(), http.DefaultClient, addr, "team/app", true)
+	require.NoError(t, err)
+	require.Equal(t, want, tags)
+}
+
+func TestNextPageURL(t *testing.T) {
+	const page = "https://registry.example.com:5000/v2/_catalog?last=a&n=100"
+
+	tests := []struct {
+		name    string
+		link    string
+		want    string
+		wantErr string
+	}{
+		{name: "no header"},
+		{
+			name: "relative",
+			link: `</v2/_catalog?last=b&n=100>; rel="next"`,
+			want: "https://registry.example.com:5000/v2/_catalog?last=b&n=100",
+		},
+		{
+			name: "absolute",
+			link: `<https://registry.example.com:5000/v2/_catalog?last=b&n=100>; rel="next"`,
+			want: "https://registry.example.com:5000/v2/_catalog?last=b&n=100",
+		},
+		{name: "malformed", link: "/v2/_catalog?last=b", wantErr: "invalid Link header"},
+		{name: "other host", link: `<https://other.example.com/v2/_catalog?last=b>; rel="next"`, wantErr: "is not on"},
+		{name: "downgrade to http", link: `<http://registry.example.com:5000/v2/_catalog?last=b>; rel="next"`, wantErr: "is not on"},
+		{name: "same page", link: `<` + page + `>; rel="next"`, wantErr: "is the current page"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			current, err := url.Parse(page)
+			require.NoError(t, err)
+
+			got, err := nextPageURL(current, tt.link)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
 }
 
 func TestCollectCachedImages(t *testing.T) {

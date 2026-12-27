@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/crane"
@@ -122,52 +124,87 @@ func registryScheme(insecure bool) string {
 	return "https"
 }
 
-func fetchCatalog(ctx context.Context, client *http.Client, registryHost string, insecure bool) (_ []string, retErr error) {
-	url := fmt.Sprintf("%s://%s/v2/_catalog", registryScheme(insecure), registryHost)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create catalog request: %w", err)
+func fetchCatalog(ctx context.Context, client *http.Client, registryHost string, insecure bool) ([]string, error) {
+	var repos []string
+
+	next := fmt.Sprintf("%s://%s/v2/_catalog", registryScheme(insecure), registryHost)
+	for next != "" {
+		var page catalogResponse
+		var err error
+		if next, err = fetchPage(ctx, client, next, &page); err != nil {
+			return nil, fmt.Errorf("catalog request: %w", err)
+		}
+		repos = append(repos, page.Repositories...)
 	}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("catalog request: %w", err)
-	}
-	defer func() { retErr = errors.Join(retErr, resp.Body.Close()) }()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("catalog request returned %s", resp.Status)
-	}
-
-	var catalog catalogResponse
-	if err := json.NewDecoder(resp.Body).Decode(&catalog); err != nil {
-		return nil, fmt.Errorf("decode catalog: %w", err)
-	}
-
-	return catalog.Repositories, nil
+	return repos, nil
 }
 
-func fetchTags(ctx context.Context, client *http.Client, registryHost, repo string, insecure bool) (_ []string, retErr error) {
-	url := fmt.Sprintf("%s://%s/v2/%s/tags/list", registryScheme(insecure), registryHost, repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func fetchTags(ctx context.Context, client *http.Client, registryHost, repo string, insecure bool) ([]string, error) {
+	var tags []string
+
+	next := fmt.Sprintf("%s://%s/v2/%s/tags/list", registryScheme(insecure), registryHost, repo)
+	for next != "" {
+		var page tagsResponse
+		var err error
+		if next, err = fetchPage(ctx, client, next, &page); err != nil {
+			return nil, fmt.Errorf("tags request: %w", err)
+		}
+		tags = append(tags, page.Tags...)
+	}
+
+	return tags, nil
+}
+
+// fetchPage decodes one page of a registry listing into page and returns the
+// URL of the next page, or "" after the last one. Registries limit a page even
+// when the request sets no limit: CNCF Distribution lists 100 repositories.
+func fetchPage(ctx context.Context, client *http.Client, pageURL string, page any) (_ string, retErr error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("create tags request: %w", err)
+		return "", fmt.Errorf("create request: %w", err)
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("tags request: %w", err)
+		return "", err
 	}
 	defer func() { retErr = errors.Join(retErr, resp.Body.Close()) }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("tags request returned %s", resp.Status)
+		return "", fmt.Errorf("registry returned %s", resp.Status)
 	}
 
-	var tags tagsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
-		return nil, fmt.Errorf("decode tags: %w", err)
+	if err := json.NewDecoder(resp.Body).Decode(page); err != nil {
+		return "", fmt.Errorf("decode response: %w", err)
 	}
 
-	return tags.Tags, nil
+	return nextPageURL(req.URL, resp.Header.Get("Link"))
+}
+
+// nextPageURL returns the target of a Link header, resolved against the URL of
+// the page that carried it, or "" if there is no next page. The registry picks
+// the target, so it may only point at another page of the same registry.
+func nextPageURL(current *url.URL, link string) (string, error) {
+	if link == "" {
+		return "", nil
+	}
+
+	target, _, ok := strings.Cut(strings.TrimPrefix(link, "<"), ">")
+	if !ok {
+		return "", fmt.Errorf("invalid Link header %q", link)
+	}
+
+	next, err := current.Parse(target)
+	if err != nil {
+		return "", fmt.Errorf("invalid Link header %q: %w", link, err)
+	}
+	if next.Scheme != current.Scheme || next.Host != current.Host {
+		return "", fmt.Errorf("next page %q is not on %s", next, current.Host)
+	}
+	if next.String() == current.String() {
+		return "", fmt.Errorf("next page %q is the current page", next)
+	}
+
+	return next.String(), nil
 }
